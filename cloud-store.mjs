@@ -33,12 +33,16 @@ export class CloudStore {
       // Writers serialize at the database, including during rolling deploys and across processes.
       const {rows:[metadata]}=await client.query('SELECT body FROM hub_metadata WHERE id=1'+(readonly?'':' FOR UPDATE'));
       check(metadata?.body.schema===2,'数据库结构需要升级，服务暂不接受写入',503);
-      const libraries=(await client.query('SELECT body FROM hub_libraries ORDER BY id')).rows.map(x=>x.body);
-      const original=new Map(libraries.map(x=>[x.id,JSON.stringify(x)]));
+      // Only single-library operations may use a partial document. Transfers and membership changes still load all libraries.
+      const scoped=name==='state'||(name==='action'&&['stock.post','stock.bulkPost','stock.batch','label.receive','part.save','bom.post','procurement.receive'].includes(args[2]?.type));
+      const query=scoped?client.query('SELECT body FROM hub_libraries WHERE id=$1',[args[1]]):name==='me'?client.query("SELECT body - 'state' - 'backups' AS body FROM hub_libraries ORDER BY id"):client.query('SELECT body FROM hub_libraries ORDER BY id');
+      const libraries=(await query).rows.map(x=>x.body);
+      const original=new Map(readonly?[]:libraries.map(x=>[x.id,JSON.stringify(x)]));
       const engine=new TeamEngine({...metadata.body,libraries}),result=await engine[name](...args);
       if(engine.changed){
         check(!readonly,'只读请求不能修改数据库');
         const next=engine.document,{libraries:changed,...meta}=next;
+        if(scoped)check(changed.length===1&&changed[0].id===args[1]&&original.has(args[1]),'库范围不匹配',409);
         for(const lib of changed){const body=JSON.stringify(lib);if(body!==original.get(lib.id))await client.query('INSERT INTO hub_libraries(id,body) VALUES($1,$2::jsonb) ON CONFLICT(id) DO UPDATE SET body=EXCLUDED.body',[lib.id,body]);original.delete(lib.id);}
         for(const id of original.keys())await client.query('DELETE FROM hub_libraries WHERE id=$1',[id]);
         await client.query('UPDATE hub_metadata SET body=$1::jsonb WHERE id=1',[JSON.stringify(meta)]);

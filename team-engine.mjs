@@ -116,8 +116,10 @@ export class TeamEngine {
     for(const x of next.usageRecords.slice(before.usageRecords.length)){x.actorId=user.id;x.actorName=user.username;}
     if(a.type==='substitution.save'){const sub=next.substitutions.find(x=>x.id===result.substitutionId);sub.actorName=user.username;sub.history.at(-1).actorName=user.username;}
     if(a.type==='project.pickSave'){const p=next.projects.find(x=>x.id===a.projectId);p.pickSession.ownerName=user.username;p.pickSession.ownerId=user.id;}
-    for(const st of next.stocks){const old=before.stocks.find(x=>x.id===st.id);if(!same(old,st))check(this.locationAllowed(m,st.locationId)&&(!old||this.locationAllowed(m,old.locationId)),'操作涉及未授权地点，整单未提交',403);}
-    for(const part of next.parts){const reserved=next.reservations.filter(x=>x.partId===part.id).reduce((n,x)=>n+x.qty,0),qty=next.stocks.filter(x=>x.partId===part.id).reduce((n,x)=>n+x.qty,0);check(qty>=reserved,`${part.sku} 扣减后会占用项目预留，请先释放或通过项目领料`);}
+    const previousStocks=new Map(before.stocks.map(st=>[st.id,st])),balances=new Map();
+    for(const st of next.stocks){balances.set(st.partId,(balances.get(st.partId)||0)+st.qty);const old=previousStocks.get(st.id);if(!same(old,st))check(this.locationAllowed(m,st.locationId)&&(!old||this.locationAllowed(m,old.locationId)),'操作涉及未授权地点，整单未提交',403);}
+    const held=new Map();for(const row of next.reservations)held.set(row.partId,(held.get(row.partId)||0)+row.qty);
+    for(const part of next.parts){const reserved=held.get(part.id)||0,qty=balances.get(part.id)||0;check(qty>=reserved,`${part.sku} 扣减后会占用项目预留，请先释放或通过项目领料`);}
     for(const o of next.orders.slice(before.orders.length)){o.actorId=user.id;o.actorName=user.username;}
     for(const r of next.reservations)if(!before.reservations.some(x=>x.id===r.id)){r.ownerId=user.id;r.ownerName=user.username;}
     if(a.type==='procurement.receive'){const item=next.procurementItems.find(x=>x.id===a.itemId);item.lastReceivedBy=user.id;item.lastReceivedName=user.username;item.lastReceivedAt=now();}
@@ -134,8 +136,9 @@ export class TeamEngine {
   });}
   backupBefore(l,reason){l.backups.push({id:uid(),createdAt:now(),reason,state:structuredClone(l.state)});l.backups=l.backups.slice(-10);}
   commitAction(db,user,l,a,out){const before=l.state;const changes=[];
-    for(const st of out.state.stocks){const old=before.stocks.find(x=>x.id===st.id);if((old?.qty||0)!==st.qty)changes.push({kind:'库存',label:out.state.parts.find(x=>x.id===st.partId)?.sku||st.partId,locationId:st.locationId,bin:st.bin,before:old?.qty||0,after:st.qty});}
-    for(const p of out.state.parts){const old=before.parts.find(x=>x.id===p.id);for(const k of ['sku','name','category','package','value','voltage','tolerance','manufacturer','minStock','critical'])if(!same(old?.[k],p[k]))changes.push({kind:k,label:p.sku,before:old?.[k]??'',after:p[k]??''});}
+    const oldStock=new Map(before.stocks.map(st=>[st.id,st])),oldParts=new Map(before.parts.map(p=>[p.id,p])),skus=new Map(out.state.parts.map(p=>[p.id,p.sku]));
+    for(const st of out.state.stocks){const old=oldStock.get(st.id);if((old?.qty||0)!==st.qty)changes.push({kind:'库存',label:skus.get(st.partId)||st.partId,locationId:st.locationId,bin:st.bin,before:old?.qty||0,after:st.qty});}
+    for(const p of out.state.parts){const old=oldParts.get(p.id);for(const k of ['sku','name','category','package','value','voltage','tolerance','manufacturer','minStock','critical'])if(!same(old?.[k],p[k]))changes.push({kind:k,label:p.sku,before:old?.[k]??'',after:p[k]??''});}
     if(a.type==='library.restore')this.backupBefore(l,'恢复前自动备份');l.state=out.state;this.audit(db,l.id,user,a.type,{rev:l.state.rev,orderId:out.order?.id||'',kind:a.kind||'',reason:text(a.reason||a.note,500),changes:changes.slice(0,300),changesCount:changes.length});}
   approve(key,lid,id,decision){return this.transaction(db=>{const {user}=this.auth(db,key),{library:l,member:m}=this.access(db,user.id,lid);check(manage(m),'只有管理员可以审批',403);const p=db.approvals.find(x=>x.id===id&&x.libraryId===lid);check(p?.status==='pending','申请不存在或已经处理');check(p.userId!==user.id,'不能审批自己的申请，请由另一位管理员处理');check(['approve','reject'].includes(decision),'审批结果无效');
     if(decision==='approve'){const actor=db.users.find(x=>x.id===p.userId),access=this.access(db,actor.id,lid);check(l.state.rev===p.action.rev,'申请期间库存已变化，请驳回后重新申请',409);const out=this.prepare(db,actor,l,access.member,p.action);this.commitAction(db,actor,l,p.action,out);p.status='approved';}

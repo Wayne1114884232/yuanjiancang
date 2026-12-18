@@ -79,8 +79,13 @@ try{
  await assert.rejects(run("mutate({type:'stock.post',kind:'损耗',stockId:S.stocks[0].id,qty:1})"),/审批/);
  assert.equal(elements.get('saveState').textContent,'已送交审批，库存尚未改变');assert.equal(run('S.stocks[0].qty'),40);
  store.teamAction(key,shared,{type:'policy.save',approvals:false,revision:store.me(key).revision});
- network=false;await assert.rejects(run("mutate({type:'stock.post',kind:'入库',stockId:S.stocks[0].id,qty:1})"),/连接/);
+ const originalFetch=context.fetch;
+ context.fetch=async(url,opts)=>{const r=await originalFetch(url,opts);if(url==='/api/action'&&r.ok)throw Error('lost receipt');return r;};
+ await run("mutate({type:'stock.post',kind:'入库',stockId:S.stocks[0].id,qty:1})");assert.equal(run('S.stocks[0].qty'),41);assert.equal(run('pendingStock()'),null);
+ context.fetch=originalFetch;
+ network=false;await assert.rejects(run("mutate({type:'stock.post',kind:'出库',stockId:S.stocks[0].id,qty:1})"),/连接/);
  assert.match(elements.get('saveState').textContent,/结果待确认/);network=true;await run('load()');
+ const originalId=run('pendingStock().requestId');await run("extraAction({dataset:{act:'stock-retry'}})");assert.equal(run('S.stocks[0].qty'),40);assert.equal(run('S.orders.at(-1).requestId'),originalId);assert.equal(run('pendingStock()'),null);
 
  // A project can exist before any physical purchase; excluded mechanical rows stay out.
  const beforeProject=run('S.orders.length');
@@ -89,6 +94,7 @@ try{
  await submit('project-import',{name:'未采购的新板',version:'V1'});
  assert.equal(run('S.projects.length'),1);assert.equal(run("S.stocks.find(st=>part(st.partId).sku==='NEW-IC').qty"),0);assert.equal(run('S.orders.length'),beforeProject);
  assert.equal(run('projectAnalysis(S.projects[0],S,20).lines[0].shortage'),40);
+ run("inventorySelected.add(S.stocks.find(st=>st.qty===0).id);localStorage.setItem(cacheKey('hide-zero'),'1');inventory()");assert.equal(run('inventoryCurrentStocks().length'),1);assert.equal(run('inventorySelected.size'),0);assert.equal(run('S.stocks.length'),2);run("localStorage.setItem(cacheKey('hide-zero'),'0')");assert.equal(run('inventoryCurrentStocks().length'),2);
  run("bom.rows=[{stockId:S.stocks[0].id,sku:'R1',value:'20k',category:'电阻',perBoard:1}]");
  assert.throws(()=>run('projectFromBom()'),/冲突/);
  // Preserve exact request IDs after uncertain responses and lock affected drafts.

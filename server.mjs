@@ -1,5 +1,6 @@
 import {openPreviewStore} from './preview-store.mjs';
 import http from 'node:http';
+import {gzip} from 'node:zlib';
 import {VERSION,releaseInfo} from './release.mjs';
 import {PREVIEW_VERSION,previewReleaseInfo} from './owner-preview-release.mjs';
 import fs from 'node:fs';
@@ -27,7 +28,15 @@ const ownerBinding=await store.configureOwner(ownerConfig.username);if(!ownerBin
 const limits=new Map();
 const cookie=req=>(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith('hub_team_session='))?.slice(17)||'';
 function sessionHeader(req,key){const secure=Boolean(publicUrl)||req.socket.encrypted||(process.env.TRUST_PROXY==='true'&&req.headers['x-forwarded-proto']==='https');return {'Set-Cookie':`hub_team_session=${key}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${key?2592000:0}${secure?'; Secure':''}`};}
-function json(res,status,data,headers={}){if(res.headersSent)return;res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',...headers});res.end(JSON.stringify(data));}
+function json(res,status,data,headers={}){
+ if(res.headersSent)return;
+ const payload=JSON.stringify(data),h={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',...headers};
+ const send=bytes=>{if(res.destroyed||res.headersSent)return;res.writeHead(status,h);res.end(bytes);};
+ if(data?.state&&payload.length>4096&&/(?:^|,)\s*gzip\s*(?:,|$)/i.test(res.req?.headers['accept-encoding']||'')){
+  h.Vary='Accept-Encoding';return gzip(payload,{level:1},(err,bytes)=>{if(err)return send(payload);h['Content-Encoding']='gzip';send(bytes);});
+ }
+ send(payload);
+}
 async function body(req,max=24000000){let size=0,chunks=[];for await(const chunk of req){size+=chunk.length;check(size<=max,'上传内容过大',413);chunks.push(chunk);}try{const x=JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}');check(x&&typeof x==='object'&&!Array.isArray(x),'请求应为对象');return x;}catch{throw new Error('请求格式不正确');}}
 function rate(req,bucket,max){const key=(process.env.TRUST_PROXY==='true'?String(req.headers['x-forwarded-for']||req.socket.remoteAddress||'').split(',').at(-1).trim():(req.socket.remoteAddress||''))+bucket,old=limits.get(key),time=Date.now();const item=old&&time-old.at<60000?old:{at:time,count:0};item.count++;limits.set(key,item);if(limits.size>10000)for(const [k,v] of limits)if(time-v.at>60000)limits.delete(k);check(item.count<=max,'操作过于频繁，请稍后再试',429);}
 const server=http.createServer(async(req,res)=>{try{
@@ -42,7 +51,9 @@ const server=http.createServer(async(req,res)=>{try{
     if(route==='share'&&method==='POST'){rate(req,'share',60);const b=await body(req,1000);return json(res,200,await store.share(b.key));}
     if(route==='version'&&method==='GET'&&preview)check((await store.me(key)).user.appOwner,'仅限 APP 所有者',403);
     if(route==='version'&&method==='GET')return json(res,200,preview?previewReleaseInfo():releaseInfo());
-    const me=await store.me(key);
+    // These routes authenticate and authorize inside the workspace transaction.
+    const scoped=req.headers['x-workspace']&&((route==='state'&&method==='GET')||(route==='action'&&method==='POST'&&key));
+    const me=scoped?null:await store.me(key);
     if(route==='owner/recovery'&&method==='POST'){rate(req,'owner-recovery',5);return json(res,200,await store.ownerRecoveryCreate(key,await body(req,4000)));}
     if(route==='owner/recovery-log'&&method==='GET')return json(res,200,await store.ownerRecoveryLog(key));
     if(route==='auth/password'&&method==='POST'){rate(req,'password',5);return json(res,200,await store.passwordChange(key,await body(req,4000)));}
