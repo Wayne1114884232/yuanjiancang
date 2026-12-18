@@ -39,6 +39,18 @@ try{
  await submit('price-settings',{priceThreshold:'15'});assert.equal(run('S.settings.priceThreshold'),15);
  await run("mutate({type:'part.save',part:{sku:'R1',name:'10K',category:'电阻',mount:'贴片',value:'10k',minStock:0},locationId:S.locations[0].id,qty:40})");
 
+ // A dropped event stream alone must not block a valid issue or turn it into a draft.
+ context.EventSource=context.window.EventSource=class{close(){} addEventListener(k,fn){this[k]=fn;}};
+ run('connectEvents();stockForm("出库",S.stocks[0].id)');await run('eventStream.onerror()');assert.equal(run('online'),true);
+ network=false;await run('refreshWhenAvailable()');assert.equal(run('online'),false);network=true;await run('refreshWhenAvailable()');assert.equal(run('online'),true);assert.ok(elements.get('dialog').open);
+ async function postInventory(id,values){const f=elements.get(id);f.values=values;for(const fn of listeners.submit)await fn({target:f,preventDefault(){}});}
+ await postInventory('stockForm',{stockId:run('S.stocks[0].id'),qty:'2',boards:'1',loss:'0',lotId:'',note:'test'});assert.equal(run('S.stocks[0].qty'),38);
+ await run("mutate({type:'part.save',part:{...S.parts[0],critical:true}})");
+ run('inventorySelected.add(S.stocks[0].id);bulkStockOutForm()');context.window.confirm=()=>false;
+ await postInventory('bulkStockOutForm',{note:'test'});assert.equal(run('S.stocks[0].qty'),38);
+ context.window.confirm=()=>true;await postInventory('bulkStockOutForm',{note:'test'});assert.equal(run('S.stocks[0].qty'),0);
+ await run("mutate({type:'part.save',part:{...S.parts[0],critical:false}}); ");await run("mutate({type:'stock.post',stockId:S.stocks[0].id,kind:'入库',qty:40})");
+ run('eventStream.close();eventStream=null');delete context.window.EventSource;delete context.EventSource;
  // Label drafts retain manual corrections, shortcut values and library isolation.
  const originalQuery=document.querySelector;
  const labelKeys=['sku','category','mount','value','tolerance','package','qty','partId','locationId','bin','time','note','manufacturer','lotCode','voltage','dielectric','power','supplier','name'];
