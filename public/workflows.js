@@ -1,5 +1,32 @@
 // Shared preview rules: no network calls and no stock changes.
 import {normalizeAbsoluteTolerance} from './logic.js';
+const ledgerKeys=['parts','stocks','lots','lotMovements','orders','events'];
+export function stockDelta(before,after){
+ if(!before||before.workspaceId!==after.workspaceId||after.rev!==before.rev+1||JSON.stringify(before.access)!==JSON.stringify(after.access))return null;
+ const changes={};
+ for(const k of Object.keys(after)){
+  if(k==='rev'||k==='updatedAt')continue;
+  if(!ledgerKeys.includes(k)){if(JSON.stringify(before[k])!==JSON.stringify(after[k]))return null;continue;}
+  const old=before[k],next=after[k];if(!Array.isArray(old)||next.length<old.length)return null;
+  const rows=[];
+  for(let i=0;i<next.length;i++){
+   if(!next[i].id||(i<old.length&&old[i].id!==next[i].id))return null;
+   if(i>=old.length||JSON.stringify(old[i])!==JSON.stringify(next[i]))rows.push([i,next[i]]);
+  }
+  if(rows.length)changes[k]={length:old.length,rows};
+ }
+ return {workspaceId:before.workspaceId,base:before.rev,rev:after.rev,updatedAt:after.updatedAt,access:after.access,changes};
+}
+export function applyStockDelta(state,d){
+ if(!state||state.workspaceId!==d.workspaceId||state.rev!==d.base||d.rev!==d.base+1||JSON.stringify(state.access)!==JSON.stringify(d.access))return null;
+ const next={...state,rev:d.rev,updatedAt:d.updatedAt};
+ for(const [k,patch] of Object.entries(d.changes)){
+  if(!ledgerKeys.includes(k)||state[k]?.length!==patch.length)return null;
+  const rows=next[k]=state[k].slice();
+  for(const [i,row] of patch.rows){if(!Number.isSafeInteger(i)||i<0||i>rows.length||!row?.id||(i<rows.length&&rows[i].id!==row.id))return null;rows[i]=row;}
+ }
+ return next;
+}
 export function labelTextChoices(text){
  const lines=String(text||'').slice(0,6000).split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
  return [...new Set(lines.flatMap(line=>[line,...line.split(/\s+|[，,;；:：=]/)]).filter(x=>x.length&&x.length<=160))].slice(0,100);

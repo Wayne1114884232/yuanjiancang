@@ -4,6 +4,19 @@ import {extractLabel,extractPhotoLabel,bestPhotoOcrText,ocrCrossCheck,choosePhot
 import {emptyState,applyAction,validateBackup} from '../domain.mjs';
 import {TeamEngine,emptyDocument} from '../team-engine.mjs';
 import {randomUUID} from 'node:crypto';
+import {scanMatch,generatePartSku} from '../public/logic.js';
+test('scan selects only a unique compatible component and retains existing lot history',()=>{
+ const s=emptyState(),raw='型号:0402WGF4701TCE 4K7士1%\n封装:0402\n数量:100',p=extractPhotoLabel(raw),part={...p,sku:generatePartSku(p),labelSku:'',minStock:0};
+ const add={type:'label.receive',part,qty:25,locationId:s.locations[0].id,bin:'A1',labelText:raw};
+ const a=applyAction(s,add).state;const m=scanMatch({...p,value:'4.7kΩ'},a.parts,a.stocks,raw);
+ assert.equal(m.stock.bin,'A1');const b=applyAction(a,{...add,partId:m.target.id,qty:Number(p.qty)}).state;
+ assert.equal(b.parts.length,1);assert.equal(b.stocks[0].qty,125);assert.equal(b.lots.length,2);
+ assert.equal(scanMatch(p,[...a.parts,{...m.target,id:'other'}],a.stocks,raw),null);
+ assert.equal(scanMatch({...p,tolerance:'5'},a.parts,a.stocks,raw),null);
+ assert.equal(scanMatch(p,a.parts,a.stocks,raw,'',['阻值冲突']),null);
+ assert.equal(scanMatch(p,a.parts,[...a.stocks,{...m.stock,bin:'A2'}],raw).stock,null);
+ assert.equal(scanMatch({...p,sku:'OTHER'},a.parts,a.stocks,raw),null);
+});
 
 test('milliohm parts and overseas bag formats parse without inventing values',()=>{
  const ohms=extractPhotoLabel('型号:RTT025R200FTE 0R2±1% 1W\n封装:2512\n数量:100');

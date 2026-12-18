@@ -87,6 +87,13 @@ try{
  assert.match(elements.get('saveState').textContent,/结果待确认/);network=true;await run('load()');
  const originalId=run('pendingStock().requestId');await run("extraAction({dataset:{act:'stock-retry'}})");assert.equal(run('S.stocks[0].qty'),40);assert.equal(run('S.orders.at(-1).requestId'),originalId);assert.equal(run('pendingStock()'),null);
 
+ network=false;run(`setConnection(false);for(const qty of [2,3])enqueueBag({type:'label.receive',partId:S.parts[0].id,part:{sku:'R1',value:'10k',category:'电阻',package:'',mount:'贴片'},locationId:S.locations[0].id,qty},false)`);
+ assert.equal(run('bagQueue().length'),2);assert.equal(run('S.stocks[0].qty'),40);
+ await assert.rejects(run("extraAction({dataset:{act:'bag-review'}})"),/连接/);assert.equal(run('bagQueue().length'),2);network=true;
+ assert.equal(run('bagQueue()[0].part.value'),'10k');
+ await run("extraAction({dataset:{act:'bag-review'}})");await run("extraAction({dataset:{act:'bag-submit'}})");assert.equal(run('S.stocks[0].qty'),45);assert.equal(run('bagQueue().length'),0);assert.match(run('recentUndo()'),/撤销这笔/);
+ await run("mutate({type:'order.undo',orderId:S.orders.at(-1).id,reason:'测试回退'})");assert.equal(run('S.stocks[0].qty'),42);
+ await run("mutate({type:'stock.post',kind:'出库',stockId:S.stocks[0].id,qty:2})");assert.equal(run('S.stocks[0].qty'),40);assert.match(run('diagnosticPanel()'),/最近记账/);
  // A project can exist before any physical purchase; excluded mechanical rows stay out.
  const beforeProject=run('S.orders.length');
  run("bom={...bom,filename:'new.csv',locationId:S.locations[0].id,rows:[{draft:{sku:'NEW-IC',name:'NEW-IC',category:'IC',mount:'贴片'},perBoard:2},{excluded:true,draft:{sku:'SCREW'},perBoard:1}]} ;projectFromBom()");

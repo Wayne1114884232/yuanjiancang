@@ -93,15 +93,38 @@ function receiptTime(value,recordedAt){
 export function applyAction(original, action) {
   const s=copy(original); const result={};
   migrateLots(s);
-  if(action.type==='label.receive') {
+  if(action.type==='label.batch'){
+    assert(Array.isArray(action.rows)&&action.rows.length>0&&action.rows.length<=50,'每批请核对 1～50 袋');
+    const created=new Map(),orders=[];
+    for(const [index,row] of action.rows.entries()){
+      try{
+        const sku=clean(row.part?.sku).toUpperCase(),previous=created.get(sku);
+        if(!row.partId&&previous){
+          for(const k of ['category','mount','package','value','tolerance','voltage','power','dielectric','manufacturer','current','tcr','frequency'])assert(clean(previous[k])===clean(row.part[k]),'同编号规格不一致，请拆开核对');
+        }
+        const one=receiveLabel(s,{...row,partId:row.partId||previous?.id,requestId:action.requestId});
+        if(!row.partId&&!previous)created.set(sku,s.parts.find(p=>p.id===one.partId));orders.push(one.order);
+      }catch(e){throw Error(`第 ${index+1} 袋：${e.message}，整批未提交`);}
+    }
+    result.orders=orders;
+  } else if(action.type==='label.receive') {
+    Object.assign(result,receiveLabel(s,action));
+  } else if(action.type==='stock.batch') {
+    return applyStockBatch(s,original,action);
+  } else return applyRemaining(s,original,action,result);
+  s.rev++;s.updatedAt=now();return {state:s,...result};
+}
+function receiveLabel(s,action){const result={};
     integer(action.qty,'入库数量',1);const p=action.part;assert(p&&typeof p==='object','请核对标签参数');
-    if(['电阻','电容','电感'].includes(p.category))assert(clean(p.value)&&clean(p.package),'请填写标称值与封装');
+    if(!action.partId&&['电阻','电容','电感'].includes(p.category))assert(clean(p.value)&&clean(p.package),'请填写标称值与封装');
     if(p.category==='晶振')assert(/^\d+(?:\.\d+)?\s*[kmg]?hz$/i.test(clean(p.value))&&clean(p.package),'晶振请填写有效频率与封装（如 26MHz / 2016）');
     let stock,partId;
     if(action.partId){const existing=s.parts.find(x=>x.id===action.partId);assert(existing,'所选元件不存在');const conflicts=labelPartConflicts(p,existing);assert(!conflicts.length,'标签参数与已有元件不符：'+conflicts.join('；'));partId=existing.id;stock=findStock(s,partId,action.locationId,action.bin);}
     else{const created=normalizePart(p);assert(!s.parts.some(x=>x.sku.toLowerCase()===created.sku.toLowerCase()),'编号已存在，请选择已有元件核对或修改编号');s.parts.push(created);partId=created.id;stock=findStock(s,partId,action.locationId,action.bin);}
     result.order=postOrder(s,{type:'入库',source:'标签核对入库',note:action.note,lotCode:action.lotCode,supplier:action.supplier,unitPrice:action.unitPrice,purchaseDate:action.purchaseDate,labelText:action.labelText,time:action.time,lines:[{stockId:stock.id,delta:Number(action.qty),base:Number(action.qty),loss:0}],requestId:action.requestId});result.partId=partId;
-  } else if(action.type==='stock.batch') {
+    return result;
+}
+function applyStockBatch(s,original,action){
     assert(Array.isArray(action.rows)&&action.rows.length>0&&action.rows.length<=1000,'请选择1～1000笔记录');
     let next=s;const orders=[];
     for(const row of action.rows){
@@ -111,7 +134,9 @@ export function applyAction(original, action) {
       const out=applyAction(next,{type:'stock.post',stockId:row.stockId,kind:row.kind,qty:row.qty,boards:row.boards??1,loss:row.loss??0,note:row.note||action.note,time:row.time||action.time,lotId:row.lotId,lotCode:row.lotCode,supplier:row.supplier,unitPrice:row.unitPrice,purchaseDate:row.purchaseDate,requestId:action.requestId});next=out.state;orders.push(out.order);
     }
     next.rev=original.rev+1;return {state:next,orders};
-  } else if (action.type==='part.save') {
+}
+function applyRemaining(s,original,action,result){
+  if (action.type==='part.save') {
     const existing=action.part.id?s.parts.find(p=>p.id===action.part.id):undefined;
     assert(!action.part.id||existing,'元件不存在');
     const explicitSku=clean(action.part?.sku);

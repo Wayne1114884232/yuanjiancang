@@ -12,9 +12,10 @@ const manage=m=>['owner','admin'].includes(m.role);
 const publicUser=u=>({id:u.id,username:u.username,recoveryReady:Boolean(u.recoveryHash),recoveryCreatedAt:u.recoveryCreatedAt||null});
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const int=(n,min,max)=>Number.isSafeInteger(Number(n))&&Number(n)>=min&&Number(n)<=max;
+import {stockDelta} from './public/workflows.js';
 const rank={readonly:0,member:1,admin:2,owner:3};
 const globalActions=new Set(['parts.bulkUpdate','location.save','settings.save']);
-const allowedActions=new Set(['label.receive','part.save','parts.bulkUpdate','location.save','settings.save','stock.post','stock.batch','stock.bulkPost','bom.post','project.save','project.reserve','project.release','project.issue','project.pickSave','procurement.bulkAdd','procurement.save','procurement.receive','procurement.cancel','usage.record','substitution.save','container.save','container.assign','container.stocktake','finishedGood.post','stock.transfer','order.undo','price.record','library.restore']);
+const allowedActions=new Set(['label.batch','label.receive','part.save','parts.bulkUpdate','location.save','settings.save','stock.post','stock.batch','stock.bulkPost','bom.post','project.save','project.reserve','project.release','project.issue','project.pickSave','procurement.bulkAdd','procurement.save','procurement.receive','procurement.cancel','usage.record','substitution.save','container.save','container.assign','container.stocktake','finishedGood.post','stock.transfer','order.undo','price.record','library.restore']);
 
 export const emptyDocument=()=>({schema:2,revision:0,users:[],sessions:[],libraries:[],members:[],invites:[],requests:[],shares:[],approvals:[],audit:[],transfers:[],migrations:[],receipts:[]});
 export class TeamEngine {
@@ -85,6 +86,10 @@ export class TeamEngine {
     if(['part.save','label.receive'].includes(a.type)&&a.part?.critical)check(manage(m),'标记关键元件需要管理员权限',403);
     const autoParts=a.type==='bom.post'?a.rows:a.type==='project.save'?a.project?.rows:null;
     if(Array.isArray(autoParts)&&autoParts.some(row=>row?.autoPart?.critical))check(manage(m),'标记关键元件需要管理员权限',403);
+    if(a.type==='label.batch'){
+      check(Array.isArray(a.rows)&&a.rows.length>0&&a.rows.length<=50,'每批限 1～50 袋');
+      for(const row of a.rows){check(row?.locationId&&row.part?.sku,'请核对每袋地点与编号');this.authorize(db,user,l,m,{type:'label.receive',part:row.part,locationId:row.locationId});}
+    }
     if(a.type==='part.save'&&a.part?.id)check(manage(m),'编辑共享元件资料需要管理员权限',403);
     if(a.type==='order.undo')check(text(a.reason||a.note,500),'请填写撤销原因');
     if(a.type==='usage.record'&&a.lotId){const lot=safeLot(l.state,a.lotId);check(this.locationAllowed(m,l.state.stocks.find(st=>st.id===lot.stockId)?.locationId),'没有此批次地点的权限',403);}
@@ -129,17 +134,21 @@ export class TeamEngine {
   fingerprint(a){const payload=structuredClone(a);delete payload.rev;delete payload.requestId;return digest(JSON.stringify(payload));}
   receipt(db,user,lid,a){check(typeof a.requestId==='string'&&a.requestId.length>=10&&a.requestId.length<=100,'请求缺少唯一编号');const prior=db.receipts.find(x=>x.userId===user.id&&x.libraryId===lid&&x.requestId===a.requestId);if(prior)check(prior.fingerprint===this.fingerprint(a),'同一请求编号不能用于不同操作',409);return prior;}
   saveReceipt(db,user,lid,a,result){db.receipts.push({userId:user.id,libraryId:lid,requestId:a.requestId,fingerprint:this.fingerprint(a),result});if(db.receipts.length>10000)db.receipts.splice(0,db.receipts.length-10000);}
-  action(key,lid,a){return this.transaction(db=>{const {user}=this.auth(db,key),{library:l,member:m}=this.access(db,user.id,lid);this.authorize(db,user,l,m,a);const prior=this.receipt(db,user,lid,a);if(prior)return {...prior.result,duplicate:true,state:this.viewState(db,l,m)};
+  action(key,lid,a,incremental=false){return this.transaction(db=>{const {user}=this.auth(db,key),{library:l,member:m}=this.access(db,user.id,lid);this.authorize(db,user,l,m,a);const prior=this.receipt(db,user,lid,a);if(prior)return {...prior.result,duplicate:true,state:this.viewState(db,l,m)};
     check(a.rev===l.state.rev,'库存已更新，请刷新并核对后重新提交',409);const out=this.prepare(db,user,l,m,a);
     if((l.policy.approvals&&this.sensitive(a))||(a.type==='order.undo'&&!manage(m))){const preview=out.state.stocks.filter(st=>st.qty!==(l.state.stocks.find(x=>x.id===st.id)?.qty||0)).map(st=>({sku:out.state.parts.find(p=>p.id===st.partId)?.sku,location:out.state.locations.find(x=>x.id===st.locationId)?.name,bin:st.bin,before:l.state.stocks.find(x=>x.id===st.id)?.qty||0,after:st.qty}));const approval={id:uid(),libraryId:lid,userId:user.id,username:user.username,action:structuredClone(a),preview,status:'pending',at:now()};db.approvals.push(approval);const result={pending:true,approvalId:approval.id};this.saveReceipt(db,user,lid,a,result);this.audit(db,lid,user,'approval.request',{approvalId:approval.id,type:a.type});return {...result,state:this.viewState(db,l,m)};}
-    this.commitAction(db,user,l,a,out);const result={...out};delete result.state;this.saveReceipt(db,user,lid,a,result);return {...result,state:this.viewState(db,l,m)};
+    const priorView=incremental&&['stock.post','stock.bulkPost','stock.batch','label.receive','label.batch','part.save','bom.post','order.undo'].includes(a.type)?this.viewState(db,l,m):null;
+    this.commitAction(db,user,l,a,out);const result={...out};delete result.state;this.saveReceipt(db,user,lid,a,result);
+    const state=this.viewState(db,l,m),delta=priorView&&stockDelta(priorView,state);
+    if(delta){const {order,orders,...rest}=result;return {...rest,delta,orderIds:(orders||(order?[order]:[])).map(x=>x.id)};}
+    return {...result,state};
   });}
   backupBefore(l,reason){l.backups.push({id:uid(),createdAt:now(),reason,state:structuredClone(l.state)});l.backups=l.backups.slice(-10);}
   commitAction(db,user,l,a,out){const before=l.state;const changes=[];
     const oldStock=new Map(before.stocks.map(st=>[st.id,st])),oldParts=new Map(before.parts.map(p=>[p.id,p])),skus=new Map(out.state.parts.map(p=>[p.id,p.sku]));
     for(const st of out.state.stocks){const old=oldStock.get(st.id);if((old?.qty||0)!==st.qty)changes.push({kind:'库存',label:skus.get(st.partId)||st.partId,locationId:st.locationId,bin:st.bin,before:old?.qty||0,after:st.qty});}
     for(const p of out.state.parts){const old=oldParts.get(p.id);for(const k of ['sku','name','category','package','value','voltage','tolerance','manufacturer','minStock','critical'])if(!same(old?.[k],p[k]))changes.push({kind:k,label:p.sku,before:old?.[k]??'',after:p[k]??''});}
-    if(a.type==='library.restore')this.backupBefore(l,'恢复前自动备份');l.state=out.state;this.audit(db,l.id,user,a.type,{rev:l.state.rev,orderId:out.order?.id||'',kind:a.kind||'',reason:text(a.reason||a.note,500),changes:changes.slice(0,300),changesCount:changes.length});}
+    if(a.type==='library.restore')this.backupBefore(l,'恢复前自动备份');l.state=out.state;this.audit(db,l.id,user,a.type,{rev:l.state.rev,orderId:out.order?.id||'',orderIds:out.orders?.map(o=>o.id),originalOrderId:a.orderId||'',kind:a.kind||'',reason:text(a.reason||a.note,500),changes:changes.slice(0,300),changesCount:changes.length});}
   approve(key,lid,id,decision){return this.transaction(db=>{const {user}=this.auth(db,key),{library:l,member:m}=this.access(db,user.id,lid);check(manage(m),'只有管理员可以审批',403);const p=db.approvals.find(x=>x.id===id&&x.libraryId===lid);check(p?.status==='pending','申请不存在或已经处理');check(p.userId!==user.id,'不能审批自己的申请，请由另一位管理员处理');check(['approve','reject'].includes(decision),'审批结果无效');
     if(decision==='approve'){const actor=db.users.find(x=>x.id===p.userId),access=this.access(db,actor.id,lid);check(l.state.rev===p.action.rev,'申请期间库存已变化，请驳回后重新申请',409);const out=this.prepare(db,actor,l,access.member,p.action);this.commitAction(db,actor,l,p.action,out);p.status='approved';}
     else p.status='rejected';p.reviewedBy=user.id;p.reviewedAt=now();this.audit(db,lid,user,'approval.'+decision,{approvalId:id});return {ok:true,state:this.viewState(db,l,m)};

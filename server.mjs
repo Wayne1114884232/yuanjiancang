@@ -32,14 +32,15 @@ function json(res,status,data,headers={}){
  if(res.headersSent)return;
  const payload=JSON.stringify(data),h={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',...headers};
  const send=bytes=>{if(res.destroyed||res.headersSent)return;res.writeHead(status,h);res.end(bytes);};
- if(data?.state&&payload.length>4096&&/(?:^|,)\s*gzip\s*(?:,|$)/i.test(res.req?.headers['accept-encoding']||'')){
+ if((data?.state||data?.delta)&&payload.length>4096&&/(?:^|,)\s*gzip\s*(?:,|$)/i.test(res.req?.headers['accept-encoding']||'')){
   h.Vary='Accept-Encoding';return gzip(payload,{level:1},(err,bytes)=>{if(err)return send(payload);h['Content-Encoding']='gzip';send(bytes);});
  }
  send(payload);
 }
 async function body(req,max=24000000){let size=0,chunks=[];for await(const chunk of req){size+=chunk.length;check(size<=max,'上传内容过大',413);chunks.push(chunk);}try{const x=JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}');check(x&&typeof x==='object'&&!Array.isArray(x),'请求应为对象');return x;}catch{throw new Error('请求格式不正确');}}
 function rate(req,bucket,max){const key=(process.env.TRUST_PROXY==='true'?String(req.headers['x-forwarded-for']||req.socket.remoteAddress||'').split(',').at(-1).trim():(req.socket.remoteAddress||''))+bucket,old=limits.get(key),time=Date.now();const item=old&&time-old.at<60000?old:{at:time,count:0};item.count++;limits.set(key,item);if(limits.size>10000)for(const [k,v] of limits)if(time-v.at>60000)limits.delete(k);check(item.count<=max,'操作过于频繁，请稍后再试',429);}
-const server=http.createServer(async(req,res)=>{try{
+const server=http.createServer(async(req,res)=>{const started=performance.now();try{
+  const timing=metrics=>({'Server-Timing':`app;dur=${(performance.now()-started).toFixed(1)}`+(metrics?.dbMs!=null?`, db;dur=${metrics.dbMs.toFixed(1)}`:'')});
   const u=new URL(req.url,`http://${req.headers.host||'localhost'}`);
   if(u.pathname.startsWith('/api/')){
     check(!req.headers.origin||(publicUrl?[new URL(publicUrl).origin]:[`${u.protocol}//${req.headers.host}`,`https://${req.headers.host}`]).includes(req.headers.origin),'拒绝来自其他网站的请求',403);
@@ -62,10 +63,10 @@ const server=http.createServer(async(req,res)=>{try{
     if(route==='auth/logout'&&method==='POST'){await store.logout(key);return json(res,200,{ok:true},sessionHeader(req,''));}
     const lid=req.headers['x-workspace']||(route==='events'?u.searchParams.get('workspace'):null)||me.workspaces[0]?.id;
     const state=()=>store.state(key,lid);
-    if(route==='state'&&method==='GET')return json(res,200,{...await state(),local:false,remoteAccess:true,cloud:true});
+    if(route==='state'&&method==='GET'){const r=await state();return json(res,200,{...r,local:false,remoteAccess:true,cloud:true},timing(r));}
     if(route==='team'&&method==='GET')return json(res,200,await store.team(key,lid));
     if(route==='team/action'&&method==='POST')return json(res,200,await store.teamAction(key,lid,await body(req,100000)));
-    if(route==='action'&&method==='POST'){const b=await body(req);const result=await store.action(key,lid,b);return json(res,result.pending?202:200,result);}
+    if(route==='action'&&method==='POST'){const b=await body(req);const result=await store.action(key,lid,b,req.headers['x-stock-sync']==='delta-v1');return json(res,result.pending?202:200,result,timing(result));}
     if(route==='approve'&&method==='POST'){const b=await body(req,4000);return json(res,200,await store.approve(key,lid,b.id,b.decision));}
     if(route==='transfer'&&method==='POST')return json(res,200,await store.transfer(key,lid,await body(req,100000)));
     if(route==='backup'&&method==='GET')return json(res,200,await store.backup(key,lid,u.searchParams.get('id')),{'Content-Disposition':'attachment; filename="component-library-backup.json"'});

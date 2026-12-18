@@ -8,6 +8,7 @@ import {spawn} from 'node:child_process';
 import {openCloudStore,databaseOptions} from '../cloud-store.mjs';
 import {releaseInfo} from '../release.mjs';
 import {postgresFixture,freePort} from './postgres-fixture.mjs';
+import {applyStockDelta} from '../public/workflows.js';
 const root=fileURLToPath(new URL('..',import.meta.url));
 fs.mkdirSync(path.join(root,'test-results'),{recursive:true});
 test('PostgreSQL cloud persistence and two-device HTTP workflow',async t=>{
@@ -20,6 +21,26 @@ test('PostgreSQL cloud persistence and two-device HTTP workflow',async t=>{
   await t.test('accounts survive restart without any local SQLite copy',async()=>{await a.close();a=await openCloudStore(pg.url);assert.equal((await a.login('alice','correct-horse-123','新手机')).user.id,alice.user.id);assert.equal((await b.state(bob.key,bob.workspaces[0].id)).state.parts.length,0);await assert.rejects(b.state(bob.key,lid),/权限/);});
   await t.test('BOM inbound creates parts and outbound really decrements',async()=>{let r=await action(alice,lid,'bom.post',{kind:'入库',locationId:state.locations[0].id,boards:50,rows:[{autoPart:{sku:'R-10K',name:'10K电阻',category:'电阻',mount:'贴片',value:'10k',package:'0603'},perBoard:2},{excluded:true,perBoard:1,autoPart:{sku:'screw'}}]});assert.equal(r.state.parts.length,1);assert.equal(r.state.stocks[0].qty,100);r=await action(alice,lid,'bom.post',{kind:'出库',boards:5,rows:[{stockId:r.state.stocks[0].id,perBoard:2},{excluded:true,perBoard:1}]});assert.equal(r.state.stocks[0].qty,90);state=r.state;});
   await t.test('scoped inventory writes keep unrelated libraries intact',async()=>{const other=bob.workspaces[0].id;assert.equal((await b.state(bob.key,other)).state.stocks.length,0);await assert.rejects(b.state(bob.key,lid),/权限/);assert.equal((await a.state(alice.key,lid)).state.stocks[0].qty,90);});
+  await t.test('isolated split ledger backfill, writes and rollback',async()=>{
+    const baseId=(await team(bob,bob.workspaces[0].id,'library.create',{name:'隔离分表测试'})).workspaceId;
+    const shadow=await openCloudStore(pg.url,{mirror:true});
+    try{
+      const other=baseId,base=(await shadow.state(bob.key,other)).state;
+      const mirror=async(lib,k)=>(await shadow.pool.query(`SELECT body FROM hub_split_${k.toLowerCase()} WHERE library_id=$1 ORDER BY pos`,[lib])).rows.map(x=>x.body);
+      for(const k of ['parts','stocks','lots','orders','events','lotMovements'])assert.deepEqual(await mirror(lid,k),JSON.parse(JSON.stringify(state[k])));
+      const row={locationId:base.locations[0].id,qty:3,part:{sku:'TEST-C',name:'8pF',value:'8pF',category:'电容',mount:'贴片',package:'0201'}};
+      const action={type:'label.batch',requestId:randomUUID(),rev:base.rev,rows:[row,row]};
+      const result=await shadow.action(bob.key,other,action,true),after=applyStockDelta(base,result.delta);assert.equal(after.stocks[0].qty,6);assert.equal(after.orders.length,2);
+      for(const k of ['parts','stocks','lots','orders','events','lotMovements'])assert.deepEqual(await mirror(other,k),JSON.parse(JSON.stringify(after[k])));
+      assert.equal((await shadow.action(bob.key,other,action,true)).duplicate,true);
+      await assert.rejects(shadow.action(bob.key,other,{...action,rev:after.rev,requestId:randomUUID(),rows:[{...row,partId:after.parts[0].id},{...row,qty:0}]}),/第 2 袋/);
+      assert.equal((await mirror(other,'stocks'))[0].qty,6);
+      const undo=await shadow.action(bob.key,other,{type:'order.undo',rev:after.rev,requestId:randomUUID(),orderId:after.orders[1].id,reason:'重复扫码'},true);
+      assert.equal(applyStockDelta(after,undo.delta).stocks[0].qty,3);assert.equal((await mirror(other,'stocks'))[0].qty,3);
+      assert.equal((await mirror(other,'orders')).at(-1).undoOf,after.orders[1].id);
+      assert.equal((await a.state(bob.key,other)).state.stocks[0].qty,3);
+    }finally{await shadow.close();}
+  });
   const invite=await team(alice,lid,'invite.create',{role:'member',days:7});await team(bob,bob.workspaces[0].id,'invite.join',{code:invite.code});
   await t.test('concurrent services serialize conflicting issues and deduplicate retries',async()=>{const one={type:'stock.post',kind:'出库',stockId:state.stocks[0].id,qty:60,rev:state.rev,requestId:randomUUID()},two={...one,requestId:randomUUID()};const results=await Promise.allSettled([a.action(alice.key,lid,one),b.action(bob.key,lid,two)]);assert.equal(results.filter(x=>x.status==='fulfilled').length,1);assert.equal(results.find(x=>x.status==='rejected').reason.status,409);const won=results[0].status==='fulfilled';const retry=await b.action(won?alice.key:bob.key,lid,won?one:two);assert.equal(retry.duplicate,true);assert.equal(retry.state.stocks[0].qty,30);state=retry.state;});
   await t.test('database failure rolls back both ledger and stock',async()=>{await a.pool.query("CREATE OR REPLACE FUNCTION hub_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected write failure'; END $$");await a.pool.query('CREATE TRIGGER hub_fail_write BEFORE UPDATE ON hub_metadata FOR EACH ROW EXECUTE FUNCTION hub_test_fail()');try{await assert.rejects(action(alice,lid,'stock.post',{kind:'出库',stockId:state.stocks[0].id,qty:1}),/injected/);}finally{await a.pool.query('DROP TRIGGER hub_fail_write ON hub_metadata');await a.pool.query('DROP FUNCTION hub_test_fail()');}const after=(await b.state(alice.key,lid)).state;assert.equal(after.stocks[0].qty,30);assert.equal(after.orders.length,state.orders.length);assert.equal(after.rev,state.rev);});
@@ -59,7 +80,11 @@ test('PostgreSQL cloud persistence and two-device HTTP workflow',async t=>{
     const project=await call('action','POST',{type:'project.save',rev:fresh.rev,requestId:randomUUID(),locationId:fresh.locations[0].id,project:{name:'Zero-stock project',rows:[{autoPart:{sku:'C-ZERO',name:'C-ZERO',category:'电容',mount:'贴片'},perBoard:3}]}},acctJar,acctLib);
     assert.equal(project.status,200);assert.equal(project.data.state.stocks[0].qty,0);assert.equal(project.data.state.orders.length,0);
     fresh=project.data.state;const batch={type:'stock.batch',rows:[{stockId:fresh.stocks[0].id,kind:'入库',qty:10},{stockId:fresh.stocks[0].id,kind:'出库',qty:3}],rev:fresh.rev,requestId:randomUUID()};
-    const done=await call('action','POST',batch,acctJar,acctLib);assert.equal(done.status,200);assert.equal(done.data.state.stocks[0].qty,7);
+    const response=await fetch(base+'/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Workspace':acctLib,'X-Stock-Sync':'delta-v1',Cookie:acctJar},body:JSON.stringify(batch)});
+    assert.equal(response.status,200);assert.match(response.headers.get('server-timing'),/app;dur=[\d.]+, db;dur=[\d.]+/);
+    const patch=await response.json();assert.ok(patch.delta);assert.equal(patch.state,undefined);assert.equal(patch.delta.changes.parts,undefined);
+    const next=applyStockDelta(fresh,patch.delta);assert.equal(next.stocks[0].qty,7);assert.equal(applyStockDelta(next,patch.delta),null);assert.equal(applyStockDelta({...fresh,workspaceId:'other'},patch.delta),null);
+    assert.deepEqual(next,(await call('state','GET',undefined,acctJar,acctLib)).data.state);
     await stop();await start();
     const again=await call('action','POST',batch,acctJar,acctLib);assert.equal(again.data.duplicate,true);assert.equal(again.data.state.stocks[0].qty,7);
     const own=await a.login('alice','correct-horse-123','owner test'),ownerJar='hub_team_session='+own.key;

@@ -456,6 +456,25 @@ export function choosePhotoOcrText(first,second,icMode=false){
  const useful=[icMode?'sku':'value','qty','package'];
  return useful.some(k=>!a[k]&&b[k])&&keys.every(k=>!a[k]||b[k]&&same(k,a[k],b[k]))?second:first;
 }
+export function scanMatch(p,parts,stocks,raw='',location='',conflicts=[]){
+ if(conflicts.length||!p.package||!p.category||p.category==='其他'||p.fieldWarnings?.length)return null;
+ const passive=['电阻','电容','电感'].includes(p.category),identity=raw?extractLabel(raw):p;
+ const sku=String(p.sku||identity.sku||'').trim().toUpperCase();
+ if(!passive&&!sku)return null;
+ if(passive&&(!p.value||(!p.tolerance&&p.value!=='0Ω')))return null;
+ const candidates=parts.filter(x=>{
+  if(x.category!==p.category||labelPartConflicts(p,x).length)return false;
+  const exact=sku&&sku===String(x.sku).toUpperCase();
+  if(!exact&&(!passive||(sku&&x.sku!==generatePartSku(x))))return false;
+  if(identity.manufacturer&&x.manufacturer&&norm(identity.manufacturer)!==norm(x.manufacturer))return false;
+  if(!exact&&['voltage','power','dielectric','tolerance','manufacturer'].some(k=>x[k]&&!(p[k]||(k==='manufacturer'&&identity.manufacturer))))return false;
+  if(!exact&&['tcr','current','function'].some(k=>x[k]&&!p[k]))return false;
+  return true;
+ });
+ if(candidates.length!==1)return null;
+ const target=candidates[0],bins=stocks.filter(st=>st.partId===target.id&&(!location||st.locationId===location));
+ return {target,stock:bins.length===1?bins[0]:null,multiple:bins.length>1};
+}
 export function labelPartConflicts(label,existing){
  const explicitSku=label.labelSku??label.sku;
  const skuMismatch=explicitSku&&String(explicitSku).trim().toUpperCase()!==String(existing.sku||'').trim().toUpperCase();
